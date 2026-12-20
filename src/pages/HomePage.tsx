@@ -58,7 +58,7 @@ export const HomePage: React.FC = () => {
                 Open Document Scanner
               </Link>
               <a href="#tools" className="btn-secondary px-7 py-3.5 text-sm sm:text-base">
-                Explore All 19 Tools
+                Explore All 20 Tools
                 <ArrowRight className="h-4 w-4" />
               </a>
             </div>
@@ -246,7 +246,7 @@ export const HomePage: React.FC = () => {
               </div>
               <div className="grid grid-cols-2 gap-4">
                 {[
-                  { stat: '19+', label: 'Dedicated Working Tools' },
+                  { stat: '20+', label: 'Dedicated Working Tools' },
                   { stat: '16+', label: 'OCR Languages' },
                   { stat: 'AES-256', label: 'Browser PDF Encryption' },
                   { stat: '0 bytes', label: 'Sent to External Servers' },

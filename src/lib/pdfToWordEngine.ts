@@ -3,6 +3,7 @@ import {
   BorderStyle,
   Document as DocxDocument,
   HeadingLevel,
+  ImageRun,
   Packer,
   PageBreak,
   PageOrientation,
@@ -16,13 +17,15 @@ import {
 } from 'docx';
 import { pdfjsLib, closePdfProxy } from './pdfWorker';
 import { runOcrOnImages } from './ocr';
-import { readFileAsArrayBuffer } from './utils';
+import { dataUrlToUint8Array, readFileAsArrayBuffer } from './utils';
+
+export type PdfToWordMode = 'editable' | 'visual-fidelity';
 
 interface TextSpan {
   str: string;
   x: number;
-  y: number; // PDF bottom-up Y
-  top: number; // Top-down Y
+  y: number;
+  top: number;
   width: number;
   height: number;
   fontSize: number;
@@ -30,6 +33,7 @@ interface TextSpan {
   fontFamily: string;
   bold: boolean;
   italic: boolean;
+  colorHex?: string; // 6-char hex without '#'
 }
 
 interface TextLine {
@@ -43,11 +47,21 @@ interface TextLine {
   bold: boolean;
 }
 
+interface ExtractedImage {
+  data: Uint8Array;
+  width: number;
+  height: number;
+  type: 'png' | 'jpg';
+  top: number; // approximate Y if known, else appended cleanly
+}
+
 export interface PdfToWordResult {
   blob: Blob;
   pageCount: number;
+  mode: PdfToWordMode;
   tablesDetected: number;
   multiColumnPages: number;
+  imagesExtracted: number;
   ocrPages: number;
   fontsDetected: string[];
 }
@@ -58,7 +72,7 @@ function mapPdfFontToWord(rawName: string, styleFamily?: string): {
   italic: boolean;
 } {
   const combined = `${rawName || ''} ${styleFamily || ''}`.toLowerCase();
-  const bold = /bold|black|heavy|semibold|demi|medi(?!um)?|[-_]bd\b/.test(combined);
+  const bold = /bold|black|heavy|semibold|demi|[-_]bd\b/.test(combined);
   const italic = /italic|oblique|slant|[-_]it\b/.test(combined);
 
   let family = 'Calibri';
@@ -75,6 +89,10 @@ function mapPdfFontToWord(rawName: string, styleFamily?: string): {
 
 function ptToTwip(pt: number): number {
   return Math.max(0, Math.round(pt * 20));
+}
+
+function pxFromPt(pt: number): number {
+  return Math.max(16, Math.round((pt * 96) / 72));
 }
 
 function groupSpansIntoLines(spans: TextSpan[], tolerance = 3.5): TextLine[] {
@@ -94,20 +112,15 @@ function groupSpansIntoLines(spans: TextSpan[], tolerance = 3.5): TextLine[] {
   return rawLines
     .map((group) => {
       const ordered = group.sort((a, b) => a.x - b.x);
-      const text = ordered
-        .map((s) => s.str)
-        .join('')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const text = ordered.map((s) => s.str).join('').replace(/\s+/g, ' ').trim();
       const left = Math.min(...ordered.map((s) => s.x));
       const right = Math.max(...ordered.map((s) => s.x + s.width));
       const top = Math.min(...ordered.map((s) => s.top));
       const bottom = Math.max(...ordered.map((s) => s.top + s.height));
-      const avgFontSize =
-        ordered.reduce((sum, s) => sum + s.fontSize * Math.max(1, s.str.length), 0) /
-        Math.max(1, ordered.reduce((sum, s) => sum + Math.max(1, s.str.length), 0));
+      const totalChars = ordered.reduce((sum, s) => sum + Math.max(1, s.str.length), 0);
+      const avgFontSize = ordered.reduce((sum, s) => sum + s.fontSize * Math.max(1, s.str.length), 0) / Math.max(1, totalChars);
       const boldChars = ordered.filter((s) => s.bold).reduce((sum, s) => sum + s.str.trim().length, 0);
-      const totalChars = ordered.reduce((sum, s) => sum + s.str.trim().length, 0);
+      const nonEmptyChars = ordered.reduce((sum, s) => sum + s.str.trim().length, 0);
       return {
         top,
         bottom,
@@ -116,16 +129,12 @@ function groupSpansIntoLines(spans: TextSpan[], tolerance = 3.5): TextLine[] {
         avgFontSize,
         spans: ordered,
         text,
-        bold: totalChars > 0 && boldChars / totalChars > 0.65,
+        bold: nonEmptyChars > 0 && boldChars / nonEmptyChars > 0.65,
       };
     })
     .filter((l) => l.text.length > 0);
 }
 
-/**
- * Splits a line's spans into visual horizontal cells wherever the gap between adjacent spans
- * exceeds a clear tabular threshold.
- */
 function splitLineIntoCells(line: TextLine): Array<{ text: string; left: number; right: number; spans: TextSpan[] }> {
   const cells: Array<{ text: string; left: number; right: number; spans: TextSpan[] }> = [];
   let current: TextSpan[] = [];
@@ -170,18 +179,13 @@ function splitLineIntoCells(line: TextLine): Array<{ text: string; left: number;
   return cells;
 }
 
-/**
- * Detects a vertical whitespace gutter indicating a 2-column academic/editorial layout.
- * Returns the X coordinate of the gutter center if found, otherwise null.
- */
 function detectTwoColumnGutter(lines: TextLine[], pageWidth: number): number | null {
   if (lines.length < 8) return null;
   const searchStart = Math.floor(pageWidth * 0.34);
   const searchEnd = Math.ceil(pageWidth * 0.66);
-  const bins = pageWidth;
+  const bins = Math.ceil(pageWidth);
   const occupancy = new Float32Array(bins);
 
-  // Use individual span coverage rather than full line width
   let multiSpanRows = 0;
   for (const line of lines) {
     const cells = splitLineIntoCells(line);
@@ -196,10 +200,8 @@ function detectTwoColumnGutter(lines: TextLine[], pageWidth: number): number | n
     }
   }
 
-  // Must actually have significant content split across both sides
   if (multiSpanRows < Math.max(4, lines.length * 0.35)) return null;
 
-  // Find widest low-occupancy vertical band in the middle third of the page
   let bestStart = -1;
   let bestEnd = -1;
   let curStart = -1;
@@ -221,11 +223,7 @@ function detectTwoColumnGutter(lines: TextLine[], pageWidth: number): number | n
     bestEnd = searchEnd;
   }
 
-  const gutterWidth = bestEnd - bestStart;
-  if (gutterWidth >= 10) {
-    return (bestStart + bestEnd) / 2;
-  }
-  return null;
+  return bestEnd - bestStart >= 10 ? (bestStart + bestEnd) / 2 : null;
 }
 
 function buildTextRunsFromSpans(spans: TextSpan[], defaultSizePt: number): TextRun[] {
@@ -248,6 +246,7 @@ function buildTextRunsFromSpans(spans: TextSpan[], defaultSizePt: number): TextR
         size: Math.max(12, Math.min(96, Math.round((sp.fontSize || defaultSizePt) * 2))),
         bold: sp.bold,
         italics: sp.italic,
+        color: sp.colorHex || undefined,
       })
     );
   }
@@ -278,15 +277,11 @@ function detectAlignment(
   return AlignmentType.LEFT;
 }
 
-/**
- * Reconstructs contiguous multi-column table rows into a real editable Word Table.
- */
 function buildWordTable(
   rowCellsList: Array<Array<{ text: string; left: number; right: number; spans: TextSpan[] }>>,
   bodyFontSize: number,
   contentWidthPt: number
 ): Table {
-  // Cluster X-positions across all rows into column boundaries
   const allLefts = rowCellsList.flat().map((c) => c.left).sort((a, b) => a - b);
   const colStarts: number[] = [];
   for (const x of allLefts) {
@@ -295,12 +290,7 @@ function buildWordTable(
     }
   }
   const numCols = Math.max(2, Math.min(colStarts.length, 10));
-
-  const borderSpec = {
-    style: BorderStyle.SINGLE,
-    size: 4,
-    color: 'CBD5E1',
-  };
+  const borderSpec = { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' };
 
   const rows = rowCellsList.map((cells, rowIdx) => {
     const grid: Array<Array<{ text: string; left: number; right: number; spans: TextSpan[] }>> = Array.from(
@@ -327,23 +317,7 @@ function buildWordTable(
       tableHeader: isHeader,
       children: grid.map((bucket) => {
         const spans = bucket.flatMap((b) => b.spans);
-        const runs =
-          spans.length > 0
-            ? buildTextRunsFromSpans(spans, bodyFontSize).map((r, idx) =>
-                isHeader
-                  ? new TextRun({
-                      text: bucket[idx]?.text ?? '',
-                      bold: true,
-                      font: bucket[0]?.spans[0]?.fontFamily || 'Calibri',
-                      size: Math.max(16, Math.round(bodyFontSize * 2)),
-                      color: '1E293B',
-                    })
-                  : r
-              )
-            : [new TextRun({ text: '', size: Math.round(bodyFontSize * 2) })];
-
-        // Clean header text directly so formatting is crisp
-        const finalRuns = isHeader
+        const cellRuns = isHeader
           ? [
               new TextRun({
                 text: bucket.map((b) => b.text).join(' ').trim(),
@@ -353,24 +327,16 @@ function buildWordTable(
                 color: '0F172A',
               }),
             ]
-          : runs;
+          : spans.length > 0
+          ? buildTextRunsFromSpans(spans, bodyFontSize)
+          : [new TextRun({ text: '', size: Math.round(bodyFontSize * 2) })];
 
         return new TableCell({
           width: { size: cellWidthTwips, type: WidthType.DXA },
           shading: isHeader ? { fill: 'EEF2FF', type: ShadingType.CLEAR, color: 'auto' } : undefined,
-          borders: {
-            top: borderSpec,
-            bottom: borderSpec,
-            left: borderSpec,
-            right: borderSpec,
-          },
+          borders: { top: borderSpec, bottom: borderSpec, left: borderSpec, right: borderSpec },
           margins: { top: 80, bottom: 80, left: 110, right: 110 },
-          children: [
-            new Paragraph({
-              spacing: { before: 20, after: 20 },
-              children: finalRuns,
-            }),
-          ],
+          children: [new Paragraph({ spacing: { before: 20, after: 20 }, children: cellRuns })],
         });
       }),
     });
@@ -394,7 +360,6 @@ function convertLinesToBlocks(
 
   let i = 0;
   while (i < lines.length) {
-    // Attempt table detection: 2+ consecutive lines with >= 2 widely separated cells
     const cellsA = splitLineIntoCells(lines[i]);
     if (cellsA.length >= 2) {
       const tableRows: Array<typeof cellsA> = [cellsA];
@@ -422,7 +387,6 @@ function convertLinesToBlocks(
     const ratio = line.avgFontSize / Math.max(8, bodyFontSize);
     const alignment = detectAlignment(line, contentLeft, contentRight);
 
-    // Headings detection
     if (ratio >= 1.45 && line.text.length < 140) {
       blocks.push(
         new Paragraph({
@@ -435,7 +399,10 @@ function convertLinesToBlocks(
       i++;
       continue;
     }
-    if ((ratio >= 1.2 || (line.bold && line.text.length < 85 && line.right - line.left < contentWidth * 0.8)) && line.text.length < 140) {
+    if (
+      (ratio >= 1.2 || (line.bold && line.text.length < 85 && line.right - line.left < contentWidth * 0.8)) &&
+      line.text.length < 140
+    ) {
       blocks.push(
         new Paragraph({
           heading: HeadingLevel.HEADING_2,
@@ -448,14 +415,12 @@ function convertLinesToBlocks(
       continue;
     }
 
-    // Group consecutive body lines belonging to the same paragraph
     const paraSpans: TextSpan[] = [...line.spans];
     let lastLine = line;
     let j = i + 1;
     while (j < lines.length) {
       const next = lines[j];
-      const nextCells = splitLineIntoCells(next);
-      if (nextCells.length >= 2) break;
+      if (splitLineIntoCells(next).length >= 2) break;
       const gapY = next.top - lastLine.bottom;
       const sameSize = Math.abs(next.avgFontSize - lastLine.avgFontSize) <= 1.5;
       const isShortHeading = next.bold && next.text.length < 65;
@@ -467,7 +432,10 @@ function convertLinesToBlocks(
       j++;
     }
 
-    const indentLeft = line.left - contentLeft > 14 && alignment === AlignmentType.LEFT ? ptToTwip(line.left - contentLeft) : undefined;
+    const indentLeft =
+      line.left - contentLeft > 14 && alignment === AlignmentType.LEFT
+        ? ptToTwip(line.left - contentLeft)
+        : undefined;
     blocks.push(
       new Paragraph({
         alignment,
@@ -483,19 +451,98 @@ function convertLinesToBlocks(
 }
 
 /**
- * Layout-aware client-side PDF to Word (.docx) converter:
- * - Preserves page dimensions & orientation
- * - Maps PDF font families, sizes, bold & italic styles
- * - Detects 2-column reading order gutters
- * - Reconstructs multi-cell aligned rows as real editable Word Tables
- * - Detects headings, paragraph alignment, indentation, headers/footers & spacing
- * - Automatically falls back to Tesseract OCR for scanned/image-based pages
+ * Extracts embedded raster images from a PDF.js page via its operator list
+ * so Editable Mode preserves embedded photos, logos, and figures inside the Word file.
+ */
+async function extractImagesFromPage(
+  page: Awaited<ReturnType<Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']>['getPage']>>,
+  maxWidthPt: number
+): Promise<ExtractedImage[]> {
+  const images: ExtractedImage[] = [];
+  const seen = new Set<string>();
+  const ops = await page.getOperatorList();
+  const OPS = pdfjsLib.OPS;
+
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i];
+    if (fn !== OPS.paintImageXObject && fn !== OPS.paintInlineImageXObject) continue;
+    const imgKey = ops.argsArray[i]?.[0];
+    if (!imgKey || (typeof imgKey === 'string' && seen.has(imgKey))) continue;
+    if (typeof imgKey === 'string') seen.add(imgKey);
+
+    try {
+      const imgObj = (await new Promise<unknown>((resolve) => {
+        if (typeof imgKey === 'string') {
+          page.objs.get(imgKey, (val: unknown) => resolve(val));
+        } else {
+          resolve(imgKey);
+        }
+      })) as { width?: number; height?: number; data?: Uint8ClampedArray | Uint8Array; bitmap?: ImageBitmap; kind?: number } | null;
+
+      if (!imgObj || !imgObj.width || !imgObj.height) continue;
+      if (imgObj.width < 16 || imgObj.height < 16) continue; // skip 1px spacers
+
+      const canvas = document.createElement('canvas');
+      canvas.width = imgObj.width;
+      canvas.height = imgObj.height;
+      const ctx = canvas.getContext('2d')!;
+
+      if (imgObj.bitmap) {
+        ctx.drawImage(imgObj.bitmap, 0, 0);
+      } else if (imgObj.data) {
+        const imageData = ctx.createImageData(imgObj.width, imgObj.height);
+        const src = imgObj.data;
+        const dst = imageData.data;
+        const pxCount = imgObj.width * imgObj.height;
+        if (src.length === pxCount * 4) {
+          dst.set(src);
+        } else if (src.length === pxCount * 3) {
+          for (let p = 0; p < pxCount; p++) {
+            dst[p * 4] = src[p * 3];
+            dst[p * 4 + 1] = src[p * 3 + 1];
+            dst[p * 4 + 2] = src[p * 3 + 2];
+            dst[p * 4 + 3] = 255;
+          }
+        } else if (src.length === pxCount) {
+          for (let p = 0; p < pxCount; p++) {
+            dst[p * 4] = dst[p * 4 + 1] = dst[p * 4 + 2] = src[p];
+            dst[p * 4 + 3] = 255;
+          }
+        } else {
+          continue;
+        }
+        ctx.putImageData(imageData, 0, 0);
+      } else {
+        continue;
+      }
+
+      const dataUrl = canvas.toDataURL('image/png');
+      const pngBytes = dataUrlToUint8Array(dataUrl);
+      const maxPx = pxFromPt(maxWidthPt);
+      const targetW = Math.min(maxPx, Math.max(48, imgObj.width));
+      const targetH = Math.round((imgObj.height / imgObj.width) * targetW);
+
+      images.push({ data: pngBytes, width: targetW, height: targetH, type: 'png', top: 0 });
+    } catch {
+      // Gracefully skip unreadable/masked XObjects
+    }
+  }
+
+  return images;
+}
+
+/**
+ * Dual-mode client-side PDF to Word (.docx) engine:
+ * - 'editable': Reconstructs fonts, sizes, bold/italic, headings, alignment, 2-column layouts,
+ *               real editable Word Tables, embedded images, and runs OCR on scanned pages.
+ * - 'visual-fidelity': Embeds crisp high-res rendered page images preserving 100% visual appearance.
  */
 export async function convertPdfToWordLayoutAware(
   file: File,
-  options: { enableOcrFallback?: boolean; ocrLanguage?: string } = { enableOcrFallback: true, ocrLanguage: 'eng' },
+  options: { mode?: PdfToWordMode; enableOcrFallback?: boolean; ocrLanguage?: string } = {},
   onProgress?: (status: string, pct: number) => void
 ): Promise<PdfToWordResult> {
+  const mode: PdfToWordMode = options.mode ?? 'editable';
   const buf = await readFileAsArrayBuffer(file);
   const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
   const allBlocks: Array<Paragraph | Table> = [];
@@ -503,12 +550,87 @@ export async function convertPdfToWordLayoutAware(
 
   let tablesDetected = 0;
   let multiColumnPages = 0;
+  let imagesExtracted = 0;
   let ocrPages = 0;
   let firstPageWidthPt = 595.28;
   let firstPageHeightPt = 841.89;
 
+  if (mode === 'visual-fidelity') {
+    for (let p = 1; p <= pdf.numPages; p++) {
+      onProgress?.(`Rendering page ${p} of ${pdf.numPages} at high resolution...`, Math.round((p / pdf.numPages) * 90));
+      const page = await pdf.getPage(p);
+      const origVp = page.getViewport({ scale: 1 });
+      if (p === 1) {
+        firstPageWidthPt = origVp.width;
+        firstPageHeightPt = origVp.height;
+      }
+      const hiResVp = page.getViewport({ scale: 2.3 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(hiResVp.width);
+      canvas.height = Math.ceil(hiResVp.height);
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: hiResVp, canvas }).promise;
+
+      const jpgBytes = dataUrlToUint8Array(canvas.toDataURL('image/jpeg', 0.92));
+      imagesExtracted++;
+      allBlocks.push(
+        new Paragraph({
+          spacing: { before: 0, after: 0 },
+          children: [
+            new ImageRun({
+              data: jpgBytes,
+              type: 'jpg',
+              transformation: {
+                width: pxFromPt(origVp.width),
+                height: pxFromPt(origVp.height),
+              },
+            }),
+          ],
+        })
+      );
+      if (p < pdf.numPages) allBlocks.push(new Paragraph({ children: [new PageBreak()] }));
+    }
+
+    const pageCount = pdf.numPages;
+    await closePdfProxy(pdf);
+
+    onProgress?.('Building Visual Fidelity Word (.docx)...', 95);
+    const isLandscape = firstPageWidthPt > firstPageHeightPt;
+    const docx = new DocxDocument({
+      sections: [
+        {
+          properties: {
+            page: {
+              size: {
+                width: ptToTwip(Math.min(firstPageWidthPt, firstPageHeightPt)),
+                height: ptToTwip(Math.max(firstPageWidthPt, firstPageHeightPt)),
+                orientation: isLandscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+              },
+              margin: { top: 0, bottom: 0, left: 0, right: 0 },
+            },
+          },
+          children: allBlocks,
+        },
+      ],
+    });
+    const blob = await Packer.toBlob(docx);
+    return {
+      blob,
+      pageCount,
+      mode,
+      tablesDetected: 0,
+      multiColumnPages: 0,
+      imagesExtracted,
+      ocrPages: 0,
+      fontsDetected: ['Visual Page Snapshot'],
+    };
+  }
+
+  // EDITABLE MODE
   for (let p = 1; p <= pdf.numPages; p++) {
-    onProgress?.(`Analyzing layout of page ${p} of ${pdf.numPages}...`, Math.round(((p - 1) / pdf.numPages) * 80) + 5);
+    onProgress?.(`Analyzing layout & images on page ${p} of ${pdf.numPages}...`, Math.round(((p - 1) / pdf.numPages) * 80) + 5);
     const page = await pdf.getPage(p);
     const vp = page.getViewport({ scale: 1 });
     if (p === 1) {
@@ -518,8 +640,8 @@ export async function convertPdfToWordLayoutAware(
 
     const textContent = await page.getTextContent();
     const styles = textContent.styles || {};
-
     const spans: TextSpan[] = [];
+
     for (const item of textContent.items) {
       if (!('str' in item) || !item.str) continue;
       if (!item.str.trim() && item.width <= 0) continue;
@@ -547,9 +669,13 @@ export async function convertPdfToWordLayoutAware(
       });
     }
 
+    // Extract embedded raster images so they are NEVER silently discarded
+    const pageImages = await extractImagesFromPage(page, Math.max(220, vp.width - 108));
+    imagesExtracted += pageImages.length;
+
     const totalChars = spans.reduce((s, sp) => s + sp.str.trim().length, 0);
 
-    // Scanned/image-based page -> automatic OCR fallback into editable Word text
+    // Scanned/image-based page -> automatic OCR fallback
     if (totalChars < 15 && options.enableOcrFallback !== false) {
       onProgress?.(`Scanned page ${p} detected — running OCR...`, Math.round((p / pdf.numPages) * 85));
       const ocrVp = page.getViewport({ scale: 2.0 });
@@ -560,32 +686,28 @@ export async function convertPdfToWordLayoutAware(
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport: ocrVp, canvas }).promise;
-      const imgDataUrl = canvas.toDataURL('image/png');
-      const [ocrResult] = await runOcrOnImages([imgDataUrl], options.ocrLanguage || 'eng', (st, pct) =>
-        onProgress?.(`OCR Page ${p}: ${st}`, pct)
+      const [ocrResult] = await runOcrOnImages(
+        [canvas.toDataURL('image/png')],
+        options.ocrLanguage || 'eng',
+        (st, pct) => onProgress?.(`OCR Page ${p}: ${st}`, pct)
       );
       ocrPages++;
       const lines = (ocrResult?.text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       for (const ln of lines) {
         allBlocks.push(
-          new Paragraph({
-            spacing: { after: 100 },
-            children: [new TextRun({ text: ln, size: 22, font: 'Calibri' })],
-          })
+          new Paragraph({ spacing: { after: 100 }, children: [new TextRun({ text: ln, size: 22, font: 'Calibri' })] })
         );
       }
       if (p < pdf.numPages) allBlocks.push(new Paragraph({ children: [new PageBreak()] }));
       continue;
     }
 
-    // Group spans into visual lines
     const lines = groupSpansIntoLines(spans);
-    if (lines.length === 0) {
+    if (lines.length === 0 && pageImages.length === 0) {
       if (p < pdf.numPages) allBlocks.push(new Paragraph({ children: [new PageBreak()] }));
       continue;
     }
 
-    // Estimate body font size using weighted mode
     const sizeCounts = new Map<number, number>();
     for (const sp of spans) {
       const bucket = Math.round(sp.fontSize * 2) / 2;
@@ -600,10 +722,9 @@ export async function convertPdfToWordLayoutAware(
       }
     }
 
-    const contentLeft = Math.min(...lines.map((l) => l.left));
-    const contentRight = Math.max(...lines.map((l) => l.right));
+    const contentLeft = lines.length ? Math.min(...lines.map((l) => l.left)) : 54;
+    const contentRight = lines.length ? Math.max(...lines.map((l) => l.right)) : vp.width - 54;
 
-    // Separate top header / bottom footer bands
     const headerLines = lines.filter((l) => l.top < vp.height * 0.065 && l.text.length < 100);
     const footerLines = lines.filter((l) => l.bottom > vp.height * 0.935 && l.text.length < 100);
     const bodyLines = lines.filter((l) => !headerLines.includes(l) && !footerLines.includes(l));
@@ -618,11 +739,9 @@ export async function convertPdfToWordLayoutAware(
       );
     }
 
-    // Check for 2-column academic/editorial layout
     const gutterX = detectTwoColumnGutter(bodyLines, vp.width);
     if (gutterX !== null) {
       multiColumnPages++;
-      // Full-width lines (titles/abstracts spanning across gutter)
       const topFullWidth = bodyLines.filter((l) => l.left < gutterX - 20 && l.right > gutterX + 20 && l.top < vp.height * 0.28);
       const colLines = bodyLines.filter((l) => !topFullWidth.includes(l));
 
@@ -632,12 +751,9 @@ export async function convertPdfToWordLayoutAware(
         tablesDetected += res.tablesFound;
       }
 
-      const leftColSpans = colLines.flatMap((l) => l.spans).filter((s) => s.x + s.width / 2 < gutterX);
-      const rightColSpans = colLines.flatMap((l) => l.spans).filter((s) => s.x + s.width / 2 >= gutterX);
-      const leftLines = groupSpansIntoLines(leftColSpans);
-      const rightLines = groupSpansIntoLines(rightColSpans);
+      const leftLines = groupSpansIntoLines(colLines.flatMap((l) => l.spans).filter((s) => s.x + s.width / 2 < gutterX));
+      const rightLines = groupSpansIntoLines(colLines.flatMap((l) => l.spans).filter((s) => s.x + s.width / 2 >= gutterX));
 
-      // Reconstruct as a clean 2-column borderless Word layout table so side-by-side columns stay intact!
       const leftBlocks = convertLinesToBlocks(leftLines, bodyFontSize, contentLeft, gutterX - 6);
       const rightBlocks = convertLinesToBlocks(rightLines, bodyFontSize, gutterX + 6, contentRight);
       tablesDetected += leftBlocks.tablesFound + rightBlocks.tablesFound;
@@ -649,12 +765,8 @@ export async function convertPdfToWordLayoutAware(
         new Table({
           width: { size: ptToTwip(contentRight - contentLeft), type: WidthType.DXA },
           borders: {
-            top: noBorder,
-            bottom: noBorder,
-            left: noBorder,
-            right: noBorder,
-            insideHorizontal: noBorder,
-            insideVertical: noBorder,
+            top: noBorder, bottom: noBorder, left: noBorder, right: noBorder,
+            insideHorizontal: noBorder, insideVertical: noBorder,
           },
           rows: [
             new TableRow({
@@ -676,10 +788,27 @@ export async function convertPdfToWordLayoutAware(
           ],
         })
       );
-    } else {
+    } else if (bodyLines.length > 0) {
       const res = convertLinesToBlocks(bodyLines, bodyFontSize, contentLeft, contentRight);
       allBlocks.push(...res.blocks);
       tablesDetected += res.tablesFound;
+    }
+
+    // Insert extracted embedded images cleanly preserving aspect ratio
+    for (const img of pageImages) {
+      allBlocks.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          spacing: { before: 120, after: 120 },
+          children: [
+            new ImageRun({
+              data: img.data,
+              type: img.type,
+              transformation: { width: img.width, height: img.height },
+            }),
+          ],
+        })
+      );
     }
 
     for (const fl of footerLines) {
@@ -715,7 +844,10 @@ export async function convertPdfToWordLayoutAware(
             margin: { top: 720, bottom: 720, left: 720, right: 720 },
           },
         },
-        children: allBlocks.length > 0 ? allBlocks : [new Paragraph({ children: [new TextRun('No text found in document.')] })],
+        children:
+          allBlocks.length > 0
+            ? allBlocks
+            : [new Paragraph({ children: [new TextRun('No extractable content found in document.')] })],
       },
     ],
   });
@@ -724,8 +856,10 @@ export async function convertPdfToWordLayoutAware(
   return {
     blob,
     pageCount,
+    mode,
     tablesDetected,
     multiColumnPages,
+    imagesExtracted,
     ocrPages,
     fontsDetected: Array.from(fontsSet),
   };

@@ -126,6 +126,17 @@ export const TOOLS: ToolDefinition[] = [
     icon: 'Table',
     gradient: 'from-blue-500 to-indigo-600',
   },
+  {
+    id: 'powerpoint-to-pdf',
+    name: 'PowerPoint to PDF',
+    shortName: 'PPT → PDF',
+    description: 'Convert .pptx presentations into clean PDF slides with text and embedded images.',
+    path: '/tools/powerpoint-to-pdf',
+    category: 'convert',
+    icon: 'Presentation',
+    gradient: 'from-indigo-600 to-purple-500',
+    badge: 'New',
+  },
   // Security & Repair
   {
     id: 'protect-pdf',

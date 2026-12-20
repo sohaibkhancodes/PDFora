@@ -15,6 +15,7 @@ import { WordToPdfPage } from './pages/tools/WordToPdfPage';
 import { PdfToJpgPage } from './pages/tools/PdfToJpgPage';
 import { JpgToPdfPage } from './pages/tools/JpgToPdfPage';
 import { ExcelToPdfPage } from './pages/tools/ExcelToPdfPage';
+import { PowerPointToPdfPage } from './pages/tools/PowerPointToPdfPage';
 import { RotatePdfPage } from './pages/tools/RotatePdfPage';
 import { ProtectPdfPage } from './pages/tools/ProtectPdfPage';
 import { UnlockPdfPage } from './pages/tools/UnlockPdfPage';
@@ -46,6 +47,7 @@ export function App() {
               <Route path="/tools/pdf-to-jpg" element={<PdfToJpgPage />} />
               <Route path="/tools/jpg-to-pdf" element={<JpgToPdfPage />} />
               <Route path="/tools/excel-to-pdf" element={<ExcelToPdfPage />} />
+              <Route path="/tools/powerpoint-to-pdf" element={<PowerPointToPdfPage />} />
               <Route path="/tools/rotate-pdf" element={<RotatePdfPage />} />
               <Route path="/tools/protect-pdf" element={<ProtectPdfPage />} />
               <Route path="/tools/unlock-pdf" element={<UnlockPdfPage />} />

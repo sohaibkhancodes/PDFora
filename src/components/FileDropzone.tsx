@@ -35,6 +35,10 @@ export const FileDropzone: React.FC<FileDropzoneProps> = ({
       const arr = Array.from(incoming);
       const maxBytes = maxSizeMb * 1024 * 1024;
       const valid = arr.filter((f) => {
+        if (f.size === 0) {
+          setErrorMsg(`"${f.name}" is empty (0 bytes).`);
+          return false;
+        }
         if (f.size > maxBytes) {
           setErrorMsg(`"${f.name}" exceeds the ${maxSizeMb} MB local processing limit.`);
           return false;

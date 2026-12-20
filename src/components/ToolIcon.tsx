@@ -20,6 +20,7 @@ import {
   Hash,
   ScanText,
   FolderOpen,
+  Presentation,
   File,
 } from 'lucide-react';
 
@@ -44,6 +45,7 @@ const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   Hash,
   ScanText,
   FolderOpen,
+  Presentation,
 };
 
 interface ToolIconProps {

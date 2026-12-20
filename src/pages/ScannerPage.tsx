@@ -24,6 +24,10 @@ import {
   Smartphone,
   Copy,
   ShieldAlert,
+  Zap,
+  ZapOff,
+  Share2,
+  RefreshCw,
 } from 'lucide-react';
 import { ToolPageHeader } from '../components/ToolPageHeader';
 import { ProcessingModal } from '../components/ProcessingModal';
@@ -35,14 +39,12 @@ import {
   combineIdCardSides,
   defaultQuad,
   detectDocumentEdgesDetailed,
-  detectDocumentEdgesFromVideo,
   processScanImage,
   splitBookSpread,
-  type DocumentDetectionResult,
 } from '../lib/imageProcessing';
 import { imagesToPdf } from '../lib/pdfTools';
 import { isMobilePhone, isSecureCameraContext } from '../lib/device';
-import { downloadBlob, readFileAsDataUrl, uid } from '../lib/utils';
+import { downloadBlob, readFileAsDataUrl, shareDocument, uid } from '../lib/utils';
 
 const SCAN_MODES: { id: ScanMode; label: string; icon: React.ComponentType<{ className?: string }>; hint: string }[] = [
   { id: 'document', label: 'Document', icon: FileText, hint: 'A4/Letter papers, notes & contracts' },
@@ -65,24 +67,22 @@ export const ScannerPage: React.FC = () => {
   const { saveToLibrary } = useDashboard();
 
   const [mode, setMode] = useState<ScanMode>('document');
+  const [docName, setDocName] = useState(`PDFora_Scan_${new Date().toISOString().slice(0, 10)}`);
   const [pages, setPages] = useState<ScannedPage[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [step, setStep] = useState<'enhance' | 'crop'>('enhance');
+  const [step, setStep] = useState<'enhance' | 'crop'>('crop');
   const [processing, setProcessing] = useState<{ open: boolean; title: string; status: string }>({
     open: false,
     title: '',
     status: '',
   });
 
-  // Camera state — STRICTLY mobile rear camera only (never requests laptop/desktop webcam)
+  // Camera state — STRICTLY mobile rear camera only, POST-CAPTURE edge detection only (no continuous live loop)
   const isMobile = isMobilePhone();
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
-  const [autoCapture, setAutoCapture] = useState(true);
-  const [liveDet, setLiveDet] = useState<DocumentDetectionResult | null>(null);
-  const [stabilityPct, setStabilityPct] = useState(0);
-  const lastQuadRef = useRef<[Point, Point, Point, Point] | null>(null);
-  const stableCountRef = useRef(0);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -100,11 +100,9 @@ export const ScannerPage: React.FC = () => {
       streamRef.current = null;
     }
     setCameraReady(false);
+    setTorchOn(false);
+    setTorchSupported(false);
     setCameraOpen(false);
-    setLiveDet(null);
-    setStabilityPct(0);
-    lastQuadRef.current = null;
-    stableCountRef.current = 0;
   }, []);
 
   useEffect(() => () => stopCamera(), [stopCamera]);
@@ -146,6 +144,13 @@ export const ScannerPage: React.FC = () => {
         audio: false,
       });
       streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      if (track && typeof track.getCapabilities === 'function') {
+        const caps = track.getCapabilities() as MediaTrackCapabilities & { torch?: boolean };
+        setTorchSupported(Boolean(caps.torch));
+      } else {
+        setTorchSupported(false);
+      }
       setCameraOpen(true);
       setTimeout(() => {
         if (videoRef.current) {
@@ -172,8 +177,20 @@ export const ScannerPage: React.FC = () => {
     }
   };
 
+  const toggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next } as MediaTrackConstraintSet] });
+      setTorchOn(next);
+    } catch {
+      info('Flash unavailable', 'Your device camera does not allow toggling flash in the browser.');
+    }
+  };
+
   const addRawImage = async (dataUrl: string, label?: string) => {
-    setProcessing({ open: true, title: 'Detecting document edges...', status: 'Analyzing boundaries & isolating background' });
+    setProcessing({ open: true, title: 'Analyzing captured photo...', status: 'Detecting 4 document corners & removing background' });
     try {
       const defaultFilter: ScanFilter = mode === 'receipt' ? 'bw' : 'magic';
       const defaultContrast = mode === 'receipt' ? 20 : 8;
@@ -207,20 +224,14 @@ export const ScannerPage: React.FC = () => {
       setPages((prev) => [...prev, newPage]);
       setActiveId(newPage.id);
 
-      // If confidence is low, guide user straight into manual corner adjustment!
-      if (!detection.detected || detection.confidence < 0.6) {
-        setStep('crop');
-        info(
-          `Review corners (${Math.round(detection.confidence * 100)}% confidence)`,
-          'Auto-detection was uncertain — adjust the 4 corner handles and click Apply Crop.'
-        );
-      } else {
-        setStep('enhance');
-        success(
-          `Document detected (${Math.round(detection.confidence * 100)}%)`,
-          'Background removed & perspective corrected.'
-        );
-      }
+      // CamScanner workflow: show adjustable 4-corner preview right after capture!
+      setStep('crop');
+      success(
+        detection.detected
+          ? `Corners detected (${Math.round(detection.confidence * 100)}%)`
+          : 'Photo captured',
+        'Adjust corners if needed, or click Accept & Enhance. You can also Retake.'
+      );
     } catch (err) {
       error('Scan failed', (err as Error)?.message || 'Could not process image.');
     } finally {
@@ -243,49 +254,6 @@ export const ScannerPage: React.FC = () => {
     stopCamera();
     await addRawImage(dataUrl);
   }, [info, stopCamera]);
-
-  // Live document boundary tracking & stability auto-capture on mobile rear camera
-  useEffect(() => {
-    if (!cameraOpen || !cameraReady) return;
-    const timer = window.setInterval(() => {
-      const v = videoRef.current;
-      if (!v || !v.videoWidth || !v.videoHeight) return;
-      const det = detectDocumentEdgesFromVideo(v);
-      if (!det) return;
-      setLiveDet(det);
-
-      if (det.detected && det.confidence >= 0.62 && det.lightingOk) {
-        if (lastQuadRef.current) {
-          let totalDelta = 0;
-          for (let i = 0; i < 4; i++) {
-            totalDelta += Math.hypot(det.quad[i].x - lastQuadRef.current[i].x, det.quad[i].y - lastQuadRef.current[i].y);
-          }
-          const avgDelta = totalDelta / 4;
-          if (avgDelta < 0.03) {
-            stableCountRef.current = Math.min(4, stableCountRef.current + 1);
-          } else {
-            stableCountRef.current = Math.max(0, stableCountRef.current - 1);
-          }
-        } else {
-          stableCountRef.current = 1;
-        }
-        lastQuadRef.current = det.quad;
-        const pct = Math.round((stableCountRef.current / 4) * 100);
-        setStabilityPct(pct);
-
-        if (autoCapture && stableCountRef.current >= 4) {
-          stableCountRef.current = 0;
-          window.clearInterval(timer);
-          captureFromCamera();
-        }
-      } else {
-        stableCountRef.current = 0;
-        lastQuadRef.current = null;
-        setStabilityPct(0);
-      }
-    }, 260);
-    return () => window.clearInterval(timer);
-  }, [cameraOpen, cameraReady, autoCapture, captureFromCamera]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -450,7 +418,7 @@ export const ScannerPage: React.FC = () => {
     });
   };
 
-  const exportPdf = async (saveToDashboardOnly = false) => {
+  const exportPdf = async (saveToDashboardOnly = false, doShare = false) => {
     if (pages.length === 0) return;
     setProcessing({ open: true, title: 'Generating multi-page PDF...', status: `Combining ${pages.length} scanned page(s)` });
     try {
@@ -458,29 +426,27 @@ export const ScannerPage: React.FC = () => {
         pages.map((p) => ({ dataUrl: p.processedDataUrl })),
         { pageSize: 'a4', orientation: 'auto', margin: 16 }
       );
-      const filename = `PDFora_Scan_${new Date().toISOString().slice(0, 10)}.pdf`;
-      if (saveToDashboardOnly) {
-        await saveToLibrary({
-          name: filename,
-          blob,
-          source: 'Document Scanner',
-          category: 'scan',
-          pageCount,
-          thumbnailDataUrl: pages[0].processedDataUrl,
-        });
-        success('Saved to Scan History', `"${filename}" added to My Documents.`);
-      } else {
-        downloadBlob(blob, filename);
-        await saveToLibrary({
-          name: filename,
-          blob,
-          source: 'Document Scanner',
-          category: 'scan',
-          pageCount,
-          thumbnailDataUrl: pages[0].processedDataUrl,
-        });
-        success('PDF downloaded & saved', `"${filename}" (${pageCount} pages).`);
+      const safeName = (docName.trim() || `PDFora_Scan_${new Date().toISOString().slice(0, 10)}`).replace(/\.pdf$/i, '');
+      const filename = `${safeName}.pdf`;
+      if (doShare) {
+        const res = await shareDocument(blob, filename);
+        if (res === 'copied') info('Copied details', 'File info copied — download PDF to share it.');
+        else if (res === 'unsupported') info('Download ready', 'Click Export PDF to download and share.');
+        return;
       }
+      if (!saveToDashboardOnly) downloadBlob(blob, filename);
+      await saveToLibrary({
+        name: filename,
+        blob,
+        source: 'Document Scanner',
+        category: 'scan',
+        pageCount,
+        thumbnailDataUrl: pages[0].processedDataUrl,
+      });
+      success(
+        saveToDashboardOnly ? 'Saved to Scan History' : 'PDF downloaded & saved',
+        `"${filename}" (${pageCount} pages).`
+      );
     } catch (err) {
       error('Export failed', (err as Error)?.message || 'Could not export PDF.');
     } finally {
@@ -618,13 +584,25 @@ export const ScannerPage: React.FC = () => {
 
           {pages.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
-              <button onClick={() => exportPdf(true)} className="btn-secondary text-xs">
+              <input
+                type="text"
+                value={docName}
+                onChange={(e) => setDocName(e.target.value)}
+                placeholder="Document name"
+                className="input w-44 py-1.5 text-xs"
+                aria-label="Scanned document name"
+              />
+              <button onClick={() => exportPdf(true)} className="btn-secondary text-xs py-2 px-3">
                 <FolderPlus className="h-4 w-4" />
-                Save Scan
+                Save
               </button>
-              <button onClick={() => exportPdf(false)} className="btn-primary text-xs">
+              <button onClick={() => exportPdf(false, true)} className="btn-secondary text-xs py-2 px-3">
+                <Share2 className="h-4 w-4" />
+                Share
+              </button>
+              <button onClick={() => exportPdf(false)} className="btn-primary text-xs py-2 px-3.5">
                 <Download className="h-4 w-4" />
-                Export PDF ({pages.length} {pages.length === 1 ? 'page' : 'pages'})
+                Export PDF ({pages.length})
               </button>
             </div>
           )}
@@ -685,9 +663,20 @@ export const ScannerPage: React.FC = () => {
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {step === 'crop' ? (
                     <>
+                      {isMobile && (
+                        <button
+                          onClick={() => {
+                            deletePage(activePage.id);
+                            startCamera('environment');
+                          }}
+                          className="btn-ghost py-1.5 px-2.5 text-xs text-rose-600 hover:bg-rose-50"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" /> Retake
+                        </button>
+                      )}
                       <button onClick={autoDetectActive} className="btn-secondary py-1.5 px-3 text-xs">
                         Auto Detect
                       </button>
@@ -695,16 +684,19 @@ export const ScannerPage: React.FC = () => {
                         <Maximize2 className="h-3.5 w-3.5" /> Full
                       </button>
                       <button onClick={applyManualCrop} className="btn-primary py-1.5 px-3 text-xs">
-                        <Check className="h-3.5 w-3.5" /> Apply Crop
+                        <Check className="h-3.5 w-3.5" /> Accept &amp; Enhance
                       </button>
                     </>
                   ) : (
                     <>
+                      <button onClick={() => setStep('crop')} className="btn-secondary py-1.5 px-3 text-xs">
+                        <Crop className="h-3.5 w-3.5" /> Edit Corners
+                      </button>
                       <button
                         onClick={() => updateActivePage({ rotation: (activePage.rotation + 90) % 360 })}
                         className="btn-secondary py-1.5 px-3 text-xs"
                       >
-                        <RotateCw className="h-3.5 w-3.5" /> Rotate 90°
+                        <RotateCw className="h-3.5 w-3.5" /> Rotate
                       </button>
                       <button onClick={downloadCurrentJpg} className="btn-secondary py-1.5 px-3 text-xs">
                         <Download className="h-3.5 w-3.5" /> JPG
@@ -967,12 +959,26 @@ export const ScannerPage: React.FC = () => {
         )}
       </div>
 
-      {/* Live Camera Modal */}
+      {/* Clean Post-Capture Mobile Camera Modal (NO continuous live edge detection) */}
       {cameraOpen && (
         <div className="fixed inset-0 z-50 flex flex-col bg-slate-950">
           <div className="flex items-center justify-between px-4 py-3 text-white">
-            <span className="text-sm font-bold">Camera Scanner — {SCAN_MODES.find((m) => m.id === mode)?.label}</span>
+            <span className="text-sm font-bold">
+              Scan {SCAN_MODES.find((m) => m.id === mode)?.label}
+            </span>
             <div className="flex items-center gap-2">
+              {torchSupported && (
+                <button
+                  type="button"
+                  onClick={toggleTorch}
+                  className={`rounded-xl p-2 transition-colors ${
+                    torchOn ? 'bg-amber-500 text-slate-950' : 'bg-white/10 text-white hover:bg-white/20'
+                  }`}
+                  aria-label={torchOn ? 'Turn flash off' : 'Turn flash on'}
+                >
+                  {torchOn ? <Zap className="h-5 w-5" /> : <ZapOff className="h-5 w-5" />}
+                </button>
+              )}
               <button
                 onClick={() => {
                   const next = facingMode === 'environment' ? 'user' : 'environment';
@@ -989,79 +995,25 @@ export const ScannerPage: React.FC = () => {
               </button>
             </div>
           </div>
+
           <div className="relative flex-1 flex items-center justify-center overflow-hidden">
             <video ref={videoRef} playsInline autoPlay muted className="h-full w-full object-contain" />
-            {/* Live detected document quadrilateral */}
-            {liveDet?.detected ? (
-              <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full">
-                <polygon
-                  points={liveDet.quad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
-                  fill={liveDet.confidence >= 0.62 ? 'rgba(16,185,129,0.18)' : 'rgba(245,158,11,0.14)'}
-                  stroke={liveDet.confidence >= 0.62 ? '#10b981' : '#f59e0b'}
-                  strokeWidth="0.9"
-                  vectorEffect="non-scaling-stroke"
-                />
-                {liveDet.quad.map((p, i) => (
-                  <circle
-                    key={i}
-                    cx={p.x * 100}
-                    cy={p.y * 100}
-                    r="1.4"
-                    fill={liveDet.confidence >= 0.62 ? '#10b981' : '#f59e0b'}
-                  />
-                ))}
-              </svg>
-            ) : (
-              <div className="pointer-events-none absolute inset-8 sm:inset-16 rounded-2xl border-2 border-dashed border-indigo-400/75" />
-            )}
-
-            {/* Live positioning guidance pill */}
-            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 px-4 w-full max-w-sm">
-              <div
-                className={`rounded-full px-4 py-1.5 text-xs font-semibold text-white backdrop-blur-md shadow-lg ${
-                  liveDet?.confidence && liveDet.confidence >= 0.62 && liveDet.lightingOk
-                    ? 'bg-emerald-600/90'
-                    : liveDet && !liveDet.lightingOk
-                    ? 'bg-amber-600/90'
-                    : 'bg-slate-900/75'
-                }`}
-              >
-                {liveDet ? liveDet.guidance : 'Position all 4 edges inside the frame'}
-                {liveDet ? ` (${Math.round(liveDet.confidence * 100)}%)` : ''}
-              </div>
-              {autoCapture && stabilityPct > 0 && (
-                <div className="h-1.5 w-40 overflow-hidden rounded-full bg-white/25 backdrop-blur-sm">
-                  <div
-                    className="h-full rounded-full bg-emerald-400 transition-all duration-200"
-                    style={{ width: `${stabilityPct}%` }}
-                  />
-                </div>
-              )}
+            {/* Simple static framing guide — edges are detected AFTER pressing capture */}
+            <div className="pointer-events-none absolute inset-7 sm:inset-14 rounded-2xl border-2 border-dashed border-white/60 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)]" />
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 rounded-full bg-slate-900/75 px-4 py-1.5 text-xs font-medium text-white backdrop-blur-md">
+              Align document inside the frame &amp; tap capture
             </div>
           </div>
-          <div className="flex flex-col items-center justify-center gap-3 bg-slate-950 py-5 px-4">
-            <div className="flex items-center gap-6">
-              <button
-                type="button"
-                onClick={() => setAutoCapture((v) => !v)}
-                className={`rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                  autoCapture ? 'bg-emerald-600 text-white' : 'bg-white/10 text-slate-300'
-                }`}
-              >
-                Auto-Capture: {autoCapture ? 'ON' : 'OFF'}
-              </button>
-              <button
-                onClick={captureFromCamera}
-                disabled={!cameraReady}
-                className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-white bg-brand-gradient shadow-glow active:scale-95 transition-transform disabled:opacity-50"
-                aria-label="Capture page"
-              >
-                <Camera className="h-7 w-7 text-white" />
-              </button>
-              <span className="w-[104px] text-center text-[11px] text-slate-400">
-                {stabilityPct > 0 ? 'Hold steady…' : 'Tap to snap'}
-              </span>
-            </div>
+
+          <div className="flex items-center justify-center gap-6 bg-slate-950 py-6 px-4">
+            <button
+              onClick={captureFromCamera}
+              disabled={!cameraReady}
+              className="flex h-20 w-20 items-center justify-center rounded-full border-4 border-white bg-brand-gradient shadow-glow active:scale-95 transition-transform disabled:opacity-50"
+              aria-label="Capture document photo"
+            >
+              <Camera className="h-8 w-8 text-white" />
+            </button>
           </div>
         </div>
       )}

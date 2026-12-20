@@ -171,11 +171,11 @@ export async function compressPdf(
   };
 }
 
-// 4. PDF TO WORD (.docx) — Layout-aware reconstruction with tables, columns, fonts, headings & OCR fallback
+// 4. PDF TO WORD (.docx) — Dual-mode engine (Editable Mode + Visual Fidelity Mode)
 export async function pdfToWord(
   file: File,
   onProgress?: (status: string, pct: number) => void,
-  options?: { enableOcrFallback?: boolean; ocrLanguage?: string }
+  options?: { mode?: 'editable' | 'visual-fidelity'; enableOcrFallback?: boolean; ocrLanguage?: string }
 ): Promise<PdfToWordResult> {
   return convertPdfToWordLayoutAware(file, options, onProgress);
 }
@@ -391,6 +391,137 @@ export async function excelToPdf(
     blob: doc.output('blob'),
     pageCount: doc.getNumberOfPages(),
     sheetCount: workbook.SheetNames.length,
+  };
+}
+
+// 8b. POWERPOINT TO PDF (.pptx -> .pdf)
+export async function pptxToPdf(
+  file: File,
+  onProgress?: (status: string, pct: number) => void
+): Promise<{ blob: Blob; pageCount: number; slideCount: number }> {
+  onProgress?.('Opening PowerPoint archive...', 15);
+  const buf = await readFileAsArrayBuffer(file);
+  const zip = await JSZip.loadAsync(buf);
+
+  // Determine slide size from ppt/presentation.xml (default 16:9 widescreen 960x540 pt)
+  let slideW = 720;
+  let slideH = 405;
+  const presXmlFile = zip.file('ppt/presentation.xml');
+  if (presXmlFile) {
+    const presXml = await presXmlFile.async('string');
+    const szMatch = presXml.match(/<p:sldSz[^>]*cx="(\d+)"[^>]*cy="(\d+)"/);
+    if (szMatch) {
+      // 1 pt = 12700 EMU
+      slideW = Math.max(200, Math.round(Number(szMatch[1]) / 12700));
+      slideH = Math.max(150, Math.round(Number(szMatch[2]) / 12700));
+    }
+  }
+
+  // Gather slides sorted numerically: slide1.xml, slide2.xml, ...
+  const slidePaths = Object.keys(zip.files)
+    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+    .sort((a, b) => {
+      const na = Number(a.match(/slide(\d+)\.xml/i)?.[1] || 0);
+      const nb = Number(b.match(/slide(\d+)\.xml/i)?.[1] || 0);
+      return na - nb;
+    });
+
+  if (slidePaths.length === 0) {
+    throw new Error('No slides found. Please upload a valid .pptx PowerPoint file.');
+  }
+
+  const doc = new jsPDF({
+    orientation: slideW >= slideH ? 'landscape' : 'portrait',
+    unit: 'pt',
+    format: [slideW, slideH],
+  });
+
+  const parser = new DOMParser();
+
+  for (let i = 0; i < slidePaths.length; i++) {
+    onProgress?.(`Converting slide ${i + 1} of ${slidePaths.length}...`, Math.round(20 + (i / slidePaths.length) * 70));
+    if (i > 0) doc.addPage([slideW, slideH], slideW >= slideH ? 'landscape' : 'portrait');
+
+    // Subtle crisp slide background & top accent bar
+    doc.setFillColor(255, 255, 255);
+    doc.rect(0, 0, slideW, slideH, 'F');
+    doc.setFillColor(79, 70, 229);
+    doc.rect(0, 0, slideW, 6, 'F');
+
+    const slidePath = slidePaths[i];
+    const xmlStr = await zip.file(slidePath)!.async('string');
+    const xml = parser.parseFromString(xmlStr, 'application/xml');
+
+    // Extract text paragraphs preserving title vs body
+    const spNodes = Array.from(xml.getElementsByTagName('p:sp'));
+    let y = 44;
+    const marginX = 42;
+    const maxW = slideW - marginX * 2;
+
+    for (let sIdx = 0; sIdx < spNodes.length; sIdx++) {
+      const sp = spNodes[sIdx];
+      const paragraphs = Array.from(sp.getElementsByTagName('a:p'));
+      const isTitle = sIdx === 0 || /title/i.test(sp.innerHTML || '');
+
+      for (const p of paragraphs) {
+        const textRuns = Array.from(p.getElementsByTagName('a:t')).map((t) => t.textContent || '');
+        const lineText = textRuns.join('').trim();
+        if (!lineText) continue;
+
+        doc.setFont('helvetica', isTitle ? 'bold' : 'normal');
+        doc.setFontSize(isTitle ? 22 : 13);
+        doc.setTextColor(isTitle ? 15 : 51, isTitle ? 23 : 65, isTitle ? 42 : 85);
+
+        const wrapped = doc.splitTextToSize(lineText, maxW);
+        for (const wLine of wrapped) {
+          if (y > slideH - 36) break;
+          doc.text(wLine, marginX, y);
+          y += isTitle ? 28 : 19;
+        }
+        y += isTitle ? 10 : 6;
+      }
+    }
+
+    // Extract any embedded media images referenced by this slide's .rels file
+    const relPath = slidePath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+    const relFile = zip.file(relPath);
+    if (relFile && y < slideH - 80) {
+      const relStr = await relFile.async('string');
+      const mediaRefs = [...relStr.matchAll(/Target="\.\.\/media\/([^"]+)"/gi)].map((m) => m[1]);
+      for (const mediaName of mediaRefs.slice(0, 2)) {
+        const mediaEntry = zip.file(`ppt/media/${mediaName}`);
+        if (!mediaEntry) continue;
+        const ext = mediaName.split('.').pop()?.toLowerCase() || '';
+        if (!['png', 'jpg', 'jpeg'].includes(ext)) continue;
+        try {
+          const b64 = await mediaEntry.async('base64');
+          const mime = ext === 'png' ? 'PNG' : 'JPEG';
+          const dataUrl = `data:image/${ext === 'png' ? 'png' : 'jpeg'};base64,${b64}`;
+          const img = await loadImage(dataUrl);
+          const availH = Math.max(80, slideH - y - 34);
+          const scale = Math.min(maxW / img.width, availH / img.height, 1);
+          const dw = img.width * scale;
+          const dh = img.height * scale;
+          doc.addImage(dataUrl, mime, (slideW - dw) / 2, y + 6, dw, dh);
+          y += dh + 14;
+        } catch {
+          // skip unreadable media
+        }
+      }
+    }
+
+    // Slide number footer
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(148, 163, 184);
+    doc.text(`${i + 1} / ${slidePaths.length}`, slideW - 42, slideH - 14, { align: 'right' });
+  }
+
+  onProgress?.('Finalizing PDF...', 96);
+  return {
+    blob: doc.output('blob'),
+    pageCount: doc.getNumberOfPages(),
+    slideCount: slidePaths.length,
   };
 }
 

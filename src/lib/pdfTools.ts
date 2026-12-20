@@ -1,11 +1,11 @@
 import { PDFDocument, StandardFonts, degrees, rgb } from '@cantoo/pdf-lib';
-import { Document as DocxDocument, Packer, Paragraph, TextRun, PageBreak, HeadingLevel } from 'docx';
 import mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import JSZip from 'jszip';
 import { pdfjsLib, closePdfProxy } from './pdfWorker';
+import { convertPdfToWordLayoutAware, type PdfToWordResult } from './pdfToWordEngine';
 import { dataUrlToUint8Array, loadImage, readFileAsArrayBuffer, stripExtension } from './utils';
 import type { EditorElement } from '../types';
 
@@ -171,74 +171,13 @@ export async function compressPdf(
   };
 }
 
-// 4. PDF TO WORD (.docx)
+// 4. PDF TO WORD (.docx) — Layout-aware reconstruction with tables, columns, fonts, headings & OCR fallback
 export async function pdfToWord(
   file: File,
-  onProgress?: (status: string, pct: number) => void
-): Promise<{ blob: Blob; pageCount: number }> {
-  const buf = await readFileAsArrayBuffer(file);
-  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
-  const children: Paragraph[] = [];
-
-  for (let i = 1; i <= pdf.numPages; i++) {
-    onProgress?.(`Extracting text from page ${i} of ${pdf.numPages}...`, Math.round((i / pdf.numPages) * 85));
-    const page = await pdf.getPage(i);
-    const textContent = await page.getTextContent();
-
-    // Group text items by approximate Y coordinate (lines)
-    const lines = new Map<number, Array<{ x: number; str: string }>>();
-    for (const item of textContent.items) {
-      if (!('str' in item) || !item.str) continue;
-      const y = Math.round(item.transform[5] / 4) * 4;
-      const x = item.transform[4];
-      if (!lines.has(y)) lines.set(y, []);
-      lines.get(y)!.push({ x, str: item.str });
-    }
-
-    const sortedY = Array.from(lines.keys()).sort((a, b) => b - a);
-    for (const y of sortedY) {
-      const row = lines
-        .get(y)!
-        .sort((a, b) => a.x - b.x)
-        .map((c) => c.str)
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (!row) continue;
-      children.push(
-        new Paragraph({
-          spacing: { after: 100 },
-          children: [new TextRun({ text: row, size: 22 })],
-        })
-      );
-    }
-
-    if (i < pdf.numPages) {
-      children.push(new Paragraph({ children: [new PageBreak()] }));
-    }
-  }
-
-  const pageCount = pdf.numPages;
-  await closePdfProxy(pdf);
-
-  if (children.length === 0) {
-    children.push(
-      new Paragraph({
-        heading: HeadingLevel.HEADING_2,
-        children: [new TextRun('No selectable text found in this PDF.')],
-      }),
-      new Paragraph({
-        children: [new TextRun('If this is a scanned PDF, try running PDFora OCR first to extract text.')],
-      })
-    );
-  }
-
-  onProgress?.('Building Word (.docx) file...', 94);
-  const docx = new DocxDocument({
-    sections: [{ properties: {}, children }],
-  });
-  const blob = await Packer.toBlob(docx);
-  return { blob, pageCount };
+  onProgress?: (status: string, pct: number) => void,
+  options?: { enableOcrFallback?: boolean; ocrLanguage?: string }
+): Promise<PdfToWordResult> {
+  return convertPdfToWordLayoutAware(file, options, onProgress);
 }
 
 // 5. WORD TO PDF (.docx -> .pdf)

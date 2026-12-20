@@ -34,9 +34,11 @@ import {
   applyPerspectiveCrop,
   combineIdCardSides,
   defaultQuad,
-  detectDocumentEdges,
+  detectDocumentEdgesDetailed,
+  detectDocumentEdgesFromVideo,
   processScanImage,
   splitBookSpread,
+  type DocumentDetectionResult,
 } from '../lib/imageProcessing';
 import { imagesToPdf } from '../lib/pdfTools';
 import { isMobilePhone, isSecureCameraContext } from '../lib/device';
@@ -76,6 +78,11 @@ export const ScannerPage: React.FC = () => {
   const isMobile = isMobilePhone();
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
+  const [autoCapture, setAutoCapture] = useState(true);
+  const [liveDet, setLiveDet] = useState<DocumentDetectionResult | null>(null);
+  const [stabilityPct, setStabilityPct] = useState(0);
+  const lastQuadRef = useRef<[Point, Point, Point, Point] | null>(null);
+  const stableCountRef = useRef(0);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -94,6 +101,10 @@ export const ScannerPage: React.FC = () => {
     }
     setCameraReady(false);
     setCameraOpen(false);
+    setLiveDet(null);
+    setStabilityPct(0);
+    lastQuadRef.current = null;
+    stableCountRef.current = 0;
   }, []);
 
   useEffect(() => () => stopCamera(), [stopCamera]);
@@ -162,12 +173,12 @@ export const ScannerPage: React.FC = () => {
   };
 
   const addRawImage = async (dataUrl: string, label?: string) => {
-    setProcessing({ open: true, title: 'Detecting document edges...', status: 'Running edge detection & perspective crop' });
+    setProcessing({ open: true, title: 'Detecting document edges...', status: 'Analyzing boundaries & isolating background' });
     try {
       const defaultFilter: ScanFilter = mode === 'receipt' ? 'bw' : 'magic';
       const defaultContrast = mode === 'receipt' ? 20 : 8;
-      const detectedQuad = await detectDocumentEdges(dataUrl);
-      const cropped = await applyPerspectiveCrop(dataUrl, detectedQuad, mode);
+      const detection = await detectDocumentEdgesDetailed(dataUrl);
+      const cropped = await applyPerspectiveCrop(dataUrl, detection.quad, mode);
       const processed = await processScanImage(cropped, {
         filter: defaultFilter,
         brightness: 0,
@@ -182,7 +193,7 @@ export const ScannerPage: React.FC = () => {
         originalDataUrl: dataUrl,
         croppedDataUrl: cropped,
         processedDataUrl: processed,
-        quad: detectedQuad,
+        quad: detection.quad,
         mode,
         filter: defaultFilter,
         brightness: 0,
@@ -195,8 +206,21 @@ export const ScannerPage: React.FC = () => {
       };
       setPages((prev) => [...prev, newPage]);
       setActiveId(newPage.id);
-      setStep('enhance');
-      success('Page scanned', 'Auto-edge detection & Magic Color applied. Adjust crop anytime.');
+
+      // If confidence is low, guide user straight into manual corner adjustment!
+      if (!detection.detected || detection.confidence < 0.6) {
+        setStep('crop');
+        info(
+          `Review corners (${Math.round(detection.confidence * 100)}% confidence)`,
+          'Auto-detection was uncertain — adjust the 4 corner handles and click Apply Crop.'
+        );
+      } else {
+        setStep('enhance');
+        success(
+          `Document detected (${Math.round(detection.confidence * 100)}%)`,
+          'Background removed & perspective corrected.'
+        );
+      }
     } catch (err) {
       error('Scan failed', (err as Error)?.message || 'Could not process image.');
     } finally {
@@ -204,7 +228,7 @@ export const ScannerPage: React.FC = () => {
     }
   };
 
-  const captureFromCamera = async () => {
+  const captureFromCamera = useCallback(async () => {
     if (!videoRef.current) return;
     const v = videoRef.current;
     if (!v.videoWidth || !v.videoHeight) {
@@ -218,7 +242,50 @@ export const ScannerPage: React.FC = () => {
     const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
     stopCamera();
     await addRawImage(dataUrl);
-  };
+  }, [info, stopCamera]);
+
+  // Live document boundary tracking & stability auto-capture on mobile rear camera
+  useEffect(() => {
+    if (!cameraOpen || !cameraReady) return;
+    const timer = window.setInterval(() => {
+      const v = videoRef.current;
+      if (!v || !v.videoWidth || !v.videoHeight) return;
+      const det = detectDocumentEdgesFromVideo(v);
+      if (!det) return;
+      setLiveDet(det);
+
+      if (det.detected && det.confidence >= 0.62 && det.lightingOk) {
+        if (lastQuadRef.current) {
+          let totalDelta = 0;
+          for (let i = 0; i < 4; i++) {
+            totalDelta += Math.hypot(det.quad[i].x - lastQuadRef.current[i].x, det.quad[i].y - lastQuadRef.current[i].y);
+          }
+          const avgDelta = totalDelta / 4;
+          if (avgDelta < 0.03) {
+            stableCountRef.current = Math.min(4, stableCountRef.current + 1);
+          } else {
+            stableCountRef.current = Math.max(0, stableCountRef.current - 1);
+          }
+        } else {
+          stableCountRef.current = 1;
+        }
+        lastQuadRef.current = det.quad;
+        const pct = Math.round((stableCountRef.current / 4) * 100);
+        setStabilityPct(pct);
+
+        if (autoCapture && stableCountRef.current >= 4) {
+          stableCountRef.current = 0;
+          window.clearInterval(timer);
+          captureFromCamera();
+        }
+      } else {
+        stableCountRef.current = 0;
+        lastQuadRef.current = null;
+        setStabilityPct(0);
+      }
+    }, 260);
+    return () => window.clearInterval(timer);
+  }, [cameraOpen, cameraReady, autoCapture, captureFromCamera]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -277,9 +344,13 @@ export const ScannerPage: React.FC = () => {
 
   const autoDetectActive = async () => {
     if (!activePage) return;
-    const q = await detectDocumentEdges(activePage.originalDataUrl);
-    setPages((prev) => prev.map((p) => (p.id === activePage.id ? { ...p, quad: q } : p)));
-    info('Corners updated', 'Automatic edge detection found document boundaries.');
+    const res = await detectDocumentEdgesDetailed(activePage.originalDataUrl);
+    setPages((prev) => prev.map((p) => (p.id === activePage.id ? { ...p, quad: res.quad } : p)));
+    if (res.detected) {
+      info('Corners updated', `Detected document boundaries (${Math.round(res.confidence * 100)}% confidence).`);
+    } else {
+      info('Low confidence', res.guidance);
+    }
   };
 
   const resetQuadFull = () => {
@@ -919,18 +990,78 @@ export const ScannerPage: React.FC = () => {
             </div>
           </div>
           <div className="relative flex-1 flex items-center justify-center overflow-hidden">
-            <video ref={videoRef} playsInline autoPlay muted className="max-h-full max-w-full object-contain" />
-            <div className="pointer-events-none absolute inset-8 sm:inset-16 rounded-2xl border-2 border-indigo-400/80 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)]" />
+            <video ref={videoRef} playsInline autoPlay muted className="h-full w-full object-contain" />
+            {/* Live detected document quadrilateral */}
+            {liveDet?.detected ? (
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full">
+                <polygon
+                  points={liveDet.quad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                  fill={liveDet.confidence >= 0.62 ? 'rgba(16,185,129,0.18)' : 'rgba(245,158,11,0.14)'}
+                  stroke={liveDet.confidence >= 0.62 ? '#10b981' : '#f59e0b'}
+                  strokeWidth="0.9"
+                  vectorEffect="non-scaling-stroke"
+                />
+                {liveDet.quad.map((p, i) => (
+                  <circle
+                    key={i}
+                    cx={p.x * 100}
+                    cy={p.y * 100}
+                    r="1.4"
+                    fill={liveDet.confidence >= 0.62 ? '#10b981' : '#f59e0b'}
+                  />
+                ))}
+              </svg>
+            ) : (
+              <div className="pointer-events-none absolute inset-8 sm:inset-16 rounded-2xl border-2 border-dashed border-indigo-400/75" />
+            )}
+
+            {/* Live positioning guidance pill */}
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 px-4 w-full max-w-sm">
+              <div
+                className={`rounded-full px-4 py-1.5 text-xs font-semibold text-white backdrop-blur-md shadow-lg ${
+                  liveDet?.confidence && liveDet.confidence >= 0.62 && liveDet.lightingOk
+                    ? 'bg-emerald-600/90'
+                    : liveDet && !liveDet.lightingOk
+                    ? 'bg-amber-600/90'
+                    : 'bg-slate-900/75'
+                }`}
+              >
+                {liveDet ? liveDet.guidance : 'Position all 4 edges inside the frame'}
+                {liveDet ? ` (${Math.round(liveDet.confidence * 100)}%)` : ''}
+              </div>
+              {autoCapture && stabilityPct > 0 && (
+                <div className="h-1.5 w-40 overflow-hidden rounded-full bg-white/25 backdrop-blur-sm">
+                  <div
+                    className="h-full rounded-full bg-emerald-400 transition-all duration-200"
+                    style={{ width: `${stabilityPct}%` }}
+                  />
+                </div>
+              )}
+            </div>
           </div>
-          <div className="flex items-center justify-center gap-4 bg-slate-950 py-6">
-            <button
-              onClick={captureFromCamera}
-              disabled={!cameraReady}
-              className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-white bg-brand-gradient shadow-glow active:scale-95 transition-transform disabled:opacity-50"
-              aria-label="Capture page"
-            >
-              <Camera className="h-7 w-7 text-white" />
-            </button>
+          <div className="flex flex-col items-center justify-center gap-3 bg-slate-950 py-5 px-4">
+            <div className="flex items-center gap-6">
+              <button
+                type="button"
+                onClick={() => setAutoCapture((v) => !v)}
+                className={`rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  autoCapture ? 'bg-emerald-600 text-white' : 'bg-white/10 text-slate-300'
+                }`}
+              >
+                Auto-Capture: {autoCapture ? 'ON' : 'OFF'}
+              </button>
+              <button
+                onClick={captureFromCamera}
+                disabled={!cameraReady}
+                className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-white bg-brand-gradient shadow-glow active:scale-95 transition-transform disabled:opacity-50"
+                aria-label="Capture page"
+              >
+                <Camera className="h-7 w-7 text-white" />
+              </button>
+              <span className="w-[104px] text-center text-[11px] text-slate-400">
+                {stabilityPct > 0 ? 'Hold steady…' : 'Tap to snap'}
+              </span>
+            </div>
           </div>
         </div>
       )}

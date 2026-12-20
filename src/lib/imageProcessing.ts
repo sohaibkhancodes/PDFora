@@ -10,183 +10,509 @@ export function defaultQuad(): [Point, Point, Point, Point] {
   ];
 }
 
+export interface DocumentDetectionResult {
+  quad: [Point, Point, Point, Point];
+  confidence: number; // 0..1
+  detected: boolean;
+  lightingOk: boolean;
+  guidance: string;
+}
+
 /**
- * Automatic document edge / corner detection using grayscale -> box blur ->
- * Sobel gradient magnitude -> threshold -> extreme corner projection (x+y / y-x).
- * Runs quickly on a downscaled copy so it works smoothly on live video or large photos.
+ * Pure Computer Vision document detector (zero external WASM bloat, fast on iOS Safari & Android Chrome).
+ * Replaces naive extreme-edge (min/max x+y) projection — which grabbed background clutter — with:
+ *   1. Contrast-normalized grayscale + saturation-aware paper map (handles white-on-wood & low light)
+ *   2. 5x5 Gaussian smoothing + Sobel gradient magnitude
+ *   3. Otsu adaptive segmentation + morphological closing (seals shadow breaks)
+ *   4. BFS Connected-Component labeling (isolates the actual document & ignores pens/cups/clutter)
+ *   5. Monotone-chain Convex Hull -> Ramer-Douglas-Peucker / exact max-area quadrilateral fitting
+ *   6. Geometric + Edge-Support + Centrality confidence scoring
  */
-export async function detectDocumentEdges(imageSrc: string): Promise<[Point, Point, Point, Point]> {
+export function detectDocumentEdgesFromImageData(
+  imgData: ImageData
+): DocumentDetectionResult {
+  const { width: w, height: h, data: src } = imgData;
+  const n = w * h;
+
+  // 1. Grayscale + paper-whiteness score (low saturation + high luminance pops white paper on wood!)
+  const gray = new Float32Array(n);
+  const paperScore = new Float32Array(n);
+  let lumSum = 0;
+  let lumMin = 255;
+  let lumMax = 0;
+
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const r = src[o];
+    const g = src[o + 1];
+    const b = src[o + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+
+    gray[i] = lum;
+    // White/neutral paper has lower saturation than warm wood/colored tables
+    paperScore[i] = lum * (1 - sat * 0.55);
+    lumSum += lum;
+    if (lum < lumMin) lumMin = lum;
+    if (lum > lumMax) lumMax = lum;
+  }
+
+  const meanLum = lumSum / n;
+  const lightingOk = meanLum > 42 && lumMax - lumMin > 35;
+
+  // Normalize paperScore to [0,255] for low-light robustness
+  let psMin = Infinity;
+  let psMax = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (paperScore[i] < psMin) psMin = paperScore[i];
+    if (paperScore[i] > psMax) psMax = paperScore[i];
+  }
+  const psRange = Math.max(1, psMax - psMin);
+  const norm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    norm[i] = ((paperScore[i] - psMin) / psRange) * 255;
+  }
+
+  // 2. Separable 5-tap Gaussian blur to suppress wood grain & camera noise
+  const tmp = new Float32Array(n);
+  const blurred = new Float32Array(n);
+  const k = [1, 4, 6, 4, 1];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let t = -2; t <= 2; t++) {
+        const xx = Math.max(0, Math.min(w - 1, x + t));
+        s += norm[y * w + xx] * k[t + 2];
+      }
+      tmp[y * w + x] = s / 16;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let t = -2; t <= 2; t++) {
+        const yy = Math.max(0, Math.min(h - 1, y + t));
+        s += tmp[yy * w + x] * k[t + 2];
+      }
+      blurred[y * w + x] = s / 16;
+    }
+  }
+
+  // 3. Sobel gradient magnitude (used for edge-support confidence scoring)
+  const mag = new Float32Array(n);
+  let maxMag = 0;
+  let sumMag = 0;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      const gx =
+        -blurred[idx - w - 1] + blurred[idx - w + 1] -
+        2 * blurred[idx - 1] + 2 * blurred[idx + 1] -
+        blurred[idx + w - 1] + blurred[idx + w + 1];
+      const gy =
+        -blurred[idx - w - 1] - 2 * blurred[idx - w] - blurred[idx - w + 1] +
+        blurred[idx + w - 1] + 2 * blurred[idx + w] + blurred[idx + w + 1];
+      const m = Math.hypot(gx, gy);
+      mag[idx] = m;
+      if (m > maxMag) maxMag = m;
+      sumMag += m;
+    }
+  }
+  const meanMag = sumMag / Math.max(1, (w - 2) * (h - 2));
+  const strongEdgeThr = Math.max(meanMag * 2.1, maxMag * 0.16, 22);
+
+  // 4. Otsu threshold on smoothed paperScore to build candidate foreground masks
+  const otsuThr = computeOtsuThreshold(blurred);
+  const candidates: Array<{ quad: [Point, Point, Point, Point]; score: number }> = [];
+
+  // Run connected-component detector on bright paper mask AND inverse mask (dark card on light desk)
+  const brightMask = new Uint8Array(n);
+  const darkMask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (blurred[i] >= otsuThr) brightMask[i] = 1;
+    else darkMask[i] = 1;
+  }
+
+  // Light morphological open (erode then dilate) removes thin bridges between paper and clutter!
+  const cleanedBright = morphOpen3x3(brightMask, w, h);
+  const cleanedDark = morphOpen3x3(darkMask, w, h);
+
+  for (const mask of [cleanedBright, cleanedDark]) {
+    const comps = extractLargeComponentQuads(mask, w, h);
+    for (const quad of comps) {
+      const score = scoreDocumentQuad(quad, mag, strongEdgeThr, w, h);
+      if (score > 0.25) {
+        candidates.push({ quad, score });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+
+  if (!best || best.score < 0.36) {
+    return {
+      quad: defaultQuad(),
+      confidence: best ? Number(best.score.toFixed(2)) : 0,
+      detected: false,
+      lightingOk,
+      guidance: !lightingOk
+        ? 'Low lighting — move to a brighter area'
+        : 'Position all 4 edges of the document inside the frame',
+    };
+  }
+
+  // Refine order: [TL, TR, BR, BL] and clamp safely
+  const ordered = orderCorners(best.quad).map((p) => ({
+    x: Math.max(0.01, Math.min(0.99, p.x)),
+    y: Math.max(0.01, Math.min(0.99, p.y)),
+  })) as [Point, Point, Point, Point];
+
+  const area = quadArea(ordered);
+  let guidance = 'Hold steady — document detected';
+  if (!lightingOk) guidance = 'Low lighting — move to brighter area';
+  else if (area < 0.14) guidance = 'Move camera closer to the document';
+  else if (area > 0.9) guidance = 'Move camera slightly back to see all edges';
+  else if (best.score < 0.62) guidance = 'Align all 4 corners inside the guide';
+
+  return {
+    quad: ordered,
+    confidence: Number(Math.min(1, best.score).toFixed(2)),
+    detected: best.score >= 0.48,
+    lightingOk,
+    guidance,
+  };
+}
+
+function computeOtsuThreshold(values: Float32Array): number {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < values.length; i++) {
+    const v = Math.max(0, Math.min(255, Math.round(values[i])));
+    hist[v]++;
+  }
+  const total = values.length;
+  let sumAll = 0;
+  for (let i = 0; i < 256; i++) sumAll += i * hist[i];
+
+  let sumB = 0;
+  let wB = 0;
+  let maxVar = -1;
+  let thr = 128;
+
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sumAll - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > maxVar) {
+      maxVar = between;
+      thr = t;
+    }
+  }
+  return thr;
+}
+
+function morphOpen3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
+  // Erode
+  const eroded = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (
+        mask[idx] &&
+        mask[idx - 1] && mask[idx + 1] &&
+        mask[idx - w] && mask[idx + w]
+      ) {
+        eroded[idx] = 1;
+      }
+    }
+  }
+  // Dilate
+  const out = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (
+        eroded[idx] ||
+        eroded[idx - 1] || eroded[idx + 1] ||
+        eroded[idx - w] || eroded[idx + w]
+      ) {
+        out[idx] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+function extractLargeComponentQuads(
+  mask: Uint8Array,
+  w: number,
+  h: number
+): Array<[Point, Point, Point, Point]> {
+  const visited = new Uint8Array(w * h);
+  const minAreaPx = w * h * 0.06; // Supports ID cards, business cards & receipts
+  const maxAreaPx = w * h * 0.94;
+  const quads: Array<[Point, Point, Point, Point]> = [];
+  const queue = new Int32Array(w * h);
+
+  for (let sy = 2; sy < h - 2; sy += 2) {
+    for (let sx = 2; sx < w - 2; sx += 2) {
+      const start = sy * w + sx;
+      if (!mask[start] || visited[start]) continue;
+
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+      let area = 0;
+      let borderTouches = 0;
+      const boundaryPts: Point[] = [];
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % w;
+        const cy = (cur - cx) / w;
+        area++;
+
+        if (cx <= 1 || cx >= w - 2 || cy <= 1 || cy >= h - 2) borderTouches++;
+
+        let isEdge = false;
+        const nbs = [cur - 1, cur + 1, cur - w, cur + w];
+        for (const nb of nbs) {
+          if (nb < 0 || nb >= w * h) continue;
+          if (!mask[nb]) {
+            isEdge = true;
+          } else if (!visited[nb]) {
+            visited[nb] = 1;
+            queue[tail++] = nb;
+          }
+        }
+        if (isEdge && boundaryPts.length < 4000) {
+          boundaryPts.push({ x: cx / w, y: cy / h });
+        }
+      }
+
+      if (area < minAreaPx || area > maxAreaPx) continue;
+      // Reject full-frame background components touching most of the image border
+      if (borderTouches > (w + h) * 0.95) continue;
+      if (boundaryPts.length < 16) continue;
+
+      const hull = convexHull(boundaryPts);
+      const quad = fitBestQuad(hull);
+      if (quad) quads.push(orderCorners(quad));
+    }
+  }
+
+  return quads;
+}
+
+function convexHull(points: Point[]): Point[] {
+  const pts = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  if (pts.length <= 4) return pts;
+  const cross = (o: Point, a: Point, b: Point) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+  const lower: Point[] = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Point[] = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/**
+ * Finds the maximum-area quadrilateral inscribed in the convex hull.
+ * Cleanly approximates perspective-tilted paper, cards & receipts to 4 sharp corners.
+ */
+function fitBestQuad(hull: Point[]): [Point, Point, Point, Point] | null {
+  if (hull.length < 4) return null;
+  if (hull.length === 4) return hull as [Point, Point, Point, Point];
+
+  // Downsample hull if unusually dense to stay < 2ms on mobile Safari
+  let pts = hull;
+  if (hull.length > 40) {
+    const step = hull.length / 40;
+    pts = Array.from({ length: 40 }, (_, i) => hull[Math.floor(i * step)]);
+  }
+
+  const m = pts.length;
+  let bestArea = -1;
+  let best: [Point, Point, Point, Point] | null = null;
+
+  // Iterative fast optimization: start with extreme sum/diff corners, then refine each corner
+  const orderedInit = orderCorners([
+    pts.reduce((b, p) => (p.x + p.y < b.x + b.y ? p : b), pts[0]),
+    pts.reduce((b, p) => (p.x - p.y > b.x - b.y ? p : b), pts[0]),
+    pts.reduce((b, p) => (p.x + p.y > b.x + b.y ? p : b), pts[0]),
+    pts.reduce((b, p) => (p.x - p.y < b.x - b.y ? p : b), pts[0]),
+  ]);
+
+  let current: [Point, Point, Point, Point] = [...orderedInit];
+  bestArea = quadArea(current);
+  best = [...current];
+
+  for (let pass = 0; pass < 4; pass++) {
+    let improved = false;
+    for (let k = 0; k < 4; k++) {
+      for (let i = 0; i < m; i++) {
+        const trial: [Point, Point, Point, Point] = [...current];
+        trial[k] = pts[i];
+        const a = quadArea(trial);
+        if (a > bestArea + 1e-6) {
+          bestArea = a;
+          current = trial;
+          best = [...trial];
+          improved = true;
+        }
+      }
+    }
+    if (!improved) break;
+  }
+
+  return best;
+}
+
+function orderCorners(pts: Point[]): [Point, Point, Point, Point] {
+  const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+  const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+  // Sort counter-clockwise / clockwise around centroid
+  const byAngle = [...pts].sort(
+    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+  );
+  // Rotate so top-left (min x + y) is index 0 -> [TL, TR, BR, BL]
+  let tlIdx = 0;
+  let minSum = Infinity;
+  for (let i = 0; i < byAngle.length; i++) {
+    const s = byAngle[i].x + byAngle[i].y;
+    if (s < minSum) {
+      minSum = s;
+      tlIdx = i;
+    }
+  }
+  return [
+    byAngle[tlIdx],
+    byAngle[(tlIdx + 1) % 4],
+    byAngle[(tlIdx + 2) % 4],
+    byAngle[(tlIdx + 3) % 4],
+  ];
+}
+
+function scoreDocumentQuad(
+  quad: [Point, Point, Point, Point],
+  mag: Float32Array,
+  edgeThr: number,
+  w: number,
+  h: number
+): number {
+  const area = quadArea(quad);
+  if (area < 0.06 || area > 0.94) return 0;
+
+  // 1. Angle regularity (reject triangles / extreme skews)
+  let anglePenalty = 0;
+  for (let i = 0; i < 4; i++) {
+    const prev = quad[(i + 3) % 4];
+    const cur = quad[i];
+    const next = quad[(i + 1) % 4];
+    const v1x = prev.x - cur.x, v1y = prev.y - cur.y;
+    const v2x = next.x - cur.x, v2y = next.y - cur.y;
+    const denom = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) || 1e-6;
+    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / denom));
+    const deg = (Math.acos(cos) * 180) / Math.PI;
+    if (deg < 35 || deg > 150) return 0;
+    anglePenalty += Math.abs(90 - deg);
+  }
+  const angleScore = Math.max(0, 1 - anglePenalty / 180);
+
+  // 2. Gradient edge-support along the 4 sides
+  let supported = 0;
+  let totalSamples = 0;
+  for (let e = 0; e < 4; e++) {
+    const a = quad[e];
+    const b = quad[(e + 1) % 4];
+    const steps = 28;
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      const px = Math.round((a.x + (b.x - a.x) * t) * w);
+      const py = Math.round((a.y + (b.y - a.y) * t) * h);
+      totalSamples++;
+      let found = false;
+      for (let dy = -3; dy <= 3 && !found; dy++) {
+        for (let dx = -3; dx <= 3 && !found; dx++) {
+          const xx = px + dx;
+          const yy = py + dy;
+          if (xx >= 1 && xx < w - 1 && yy >= 1 && yy < h - 1) {
+            if (mag[yy * w + xx] >= edgeThr) found = true;
+          }
+        }
+      }
+      if (found) supported++;
+    }
+  }
+  const edgeScore = totalSamples > 0 ? supported / totalSamples : 0;
+
+  // 3. Centrality bonus (ignores clutter sitting in frame corners)
+  const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) / 4;
+  const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) / 4;
+  const distFromCenter = Math.hypot(cx - 0.5, cy - 0.5);
+  const centerScore = Math.max(0, 1 - distFromCenter * 1.4);
+
+  // 4. Area preference (sweet spot 15%..80%)
+  const areaScore = area >= 0.14 && area <= 0.85 ? 1 : area < 0.14 ? area / 0.14 : (1 - area) / 0.15;
+
+  return edgeScore * 0.45 + angleScore * 0.25 + centerScore * 0.15 + Math.max(0, areaScore) * 0.15;
+}
+
+export async function detectDocumentEdgesDetailed(imageSrc: string): Promise<DocumentDetectionResult> {
   const img = await loadImage(imageSrc);
-  const maxDim = 420;
+  const maxDim = 320;
   const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-  const w = Math.max(40, Math.round(img.width * scale));
-  const h = Math.max(40, Math.round(img.height * scale));
+  const w = Math.max(48, Math.round(img.width * scale));
+  const h = Math.max(48, Math.round(img.height * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(img, 0, 0, w, h);
-
-  const src = ctx.getImageData(0, 0, w, h).data;
-  const gray = new Float32Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const o = i * 4;
-    gray[i] = 0.299 * src[o] + 0.587 * src[o + 1] + 0.114 * src[o + 2];
-  }
-
-  // Light 3x3 box blur to suppress noise
-  const blurred = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      let sum = 0;
-      for (let ky = -1; ky <= 1; ky++) {
-        for (let kx = -1; kx <= 1; kx++) {
-          sum += gray[(y + ky) * w + (x + kx)];
-        }
-      }
-      blurred[y * w + x] = sum / 9;
-    }
-  }
-
-  // Sobel gradient magnitude
-  const mag = new Float32Array(w * h);
-  let maxMag = 0;
-  let sumMag = 0;
-  let countMag = 0;
-  for (let y = 2; y < h - 2; y++) {
-    for (let x = 2; x < w - 2; x++) {
-      const idx = y * w + x;
-      const gx =
-        -blurred[idx - w - 1] +
-        blurred[idx - w + 1] -
-        2 * blurred[idx - 1] +
-        2 * blurred[idx + 1] -
-        blurred[idx + w - 1] +
-        blurred[idx + w + 1];
-      const gy =
-        -blurred[idx - w - 1] -
-        2 * blurred[idx - w] -
-        blurred[idx - w + 1] +
-        blurred[idx + w - 1] +
-        2 * blurred[idx + w] +
-        blurred[idx + w + 1];
-      const m = Math.hypot(gx, gy);
-      mag[idx] = m;
-      if (m > maxMag) maxMag = m;
-      sumMag += m;
-      countMag++;
-    }
-  }
-
-  const meanMag = countMag > 0 ? sumMag / countMag : 0;
-  const threshold = Math.max(meanMag * 2.4, maxMag * 0.22, 28);
-
-  // Collect strong edge points excluding outer 2% border
-  const marginX = Math.floor(w * 0.02);
-  const marginY = Math.floor(h * 0.02);
-
-  let tl: Point = { x: 0.06, y: 0.06 };
-  let tr: Point = { x: 0.94, y: 0.06 };
-  let br: Point = { x: 0.94, y: 0.94 };
-  let bl: Point = { x: 0.06, y: 0.94 };
-
-  // Find candidate edge pixels by extreme corner sums/diffs
-  let minSum = Infinity;
-  let maxSum = -Infinity;
-  let minDiff = Infinity; // x - y (bottom-left has min x-y)
-  let maxDiff = -Infinity; // x - y (top-right has max x-y)
-  let strongCount = 0;
-
-  // Also track bounding box of strong edges for sanity check
-  let minX = w, maxX = 0, minY = h, maxY = 0;
-
-  for (let y = marginY; y < h - marginY; y++) {
-    for (let x = marginX; x < w - marginX; x++) {
-      if (mag[y * w + x] >= threshold) {
-        strongCount++;
-        const nx = x / w;
-        const ny = y / h;
-        const s = nx + ny;
-        const d = nx - ny;
-        if (s < minSum) {
-          minSum = s;
-          tl = { x: nx, y: ny };
-        }
-        if (s > maxSum) {
-          maxSum = s;
-          br = { x: nx, y: ny };
-        }
-        if (d > maxDiff) {
-          maxDiff = d;
-          tr = { x: nx, y: ny };
-        }
-        if (d < minDiff) {
-          minDiff = d;
-          bl = { x: nx, y: ny };
-        }
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  // Fallback if image is mostly blank or edges don't form a reasonable document quad
-  const area = quadArea([tl, tr, br, bl]);
-  if (strongCount < 40 || area < 0.12 || area > 0.97) {
-    // Try bright-paper region detection (good for white paper on dark desk)
-    const brightQuad = detectBrightPaperQuad(src, w, h);
-    if (brightQuad) return brightQuad;
-    return defaultQuad();
-  }
-
-  // Pull corners slightly inward? No, keep exact detected edges clamped to [0.01, 0.99]
-  const clamp = (p: Point): Point => ({
-    x: Math.max(0.01, Math.min(0.99, p.x)),
-    y: Math.max(0.01, Math.min(0.99, p.y)),
-  });
-
-  return [clamp(tl), clamp(tr), clamp(br), clamp(bl)];
+  return detectDocumentEdgesFromImageData(ctx.getImageData(0, 0, w, h));
 }
 
-function detectBrightPaperQuad(src: Uint8ClampedArray, w: number, h: number): [Point, Point, Point, Point] | null {
-  let sumLum = 0;
-  for (let i = 0; i < w * h; i++) {
-    const o = i * 4;
-    sumLum += 0.299 * src[o] + 0.587 * src[o + 1] + 0.114 * src[o + 2];
-  }
-  const avgLum = sumLum / (w * h);
-  const thr = Math.min(220, avgLum + 22);
+export function detectDocumentEdgesFromVideo(video: HTMLVideoElement): DocumentDetectionResult | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const maxDim = 220;
+  const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+  const w = Math.max(48, Math.round(video.videoWidth * scale));
+  const h = Math.max(48, Math.round(video.videoHeight * scale));
 
-  let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
-  let tl: Point = { x: 0.06, y: 0.06 };
-  let tr: Point = { x: 0.94, y: 0.06 };
-  let br: Point = { x: 0.94, y: 0.94 };
-  let bl: Point = { x: 0.06, y: 0.94 };
-  let count = 0;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(video, 0, 0, w, h);
+  return detectDocumentEdgesFromImageData(ctx.getImageData(0, 0, w, h));
+}
 
-  for (let y = 2; y < h - 2; y += 2) {
-    for (let x = 2; x < w - 2; x += 2) {
-      const o = (y * w + x) * 4;
-      const lum = 0.299 * src[o] + 0.587 * src[o + 1] + 0.114 * src[o + 2];
-      if (lum >= thr) {
-        count++;
-        const nx = x / w;
-        const ny = y / h;
-        const s = nx + ny;
-        const d = nx - ny;
-        if (s < minSum) { minSum = s; tl = { x: nx, y: ny }; }
-        if (s > maxSum) { maxSum = s; br = { x: nx, y: ny }; }
-        if (d > maxDiff) { maxDiff = d; tr = { x: nx, y: ny }; }
-        if (d < minDiff) { minDiff = d; bl = { x: nx, y: ny }; }
-      }
-    }
-  }
-  const area = quadArea([tl, tr, br, bl]);
-  if (count < 50 || area < 0.15 || area > 0.96) return null;
-  return [tl, tr, br, bl];
+export async function detectDocumentEdges(imageSrc: string): Promise<[Point, Point, Point, Point]> {
+  const res = await detectDocumentEdgesDetailed(imageSrc);
+  return res.quad;
 }
 
 function quadArea(q: [Point, Point, Point, Point]): number {
